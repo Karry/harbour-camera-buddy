@@ -5,7 +5,7 @@
 set -xe
 PATH=$PATH:~/SailfishOS/bin/
 
-export OS_VERSION=5.0.0.62
+export OS_VERSION=5.2.0.23
 export ARCHITECTURE=${ARCHITECTURE:-aarch64}
 export DEV_DEVICE=Xperia
 

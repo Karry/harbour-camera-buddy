@@ -31,6 +31,7 @@ BuildRequires:  pkgconfig(Qt5Svg)
 BuildRequires:  qt5-qttools-linguist
 BuildRequires:  desktop-file-utils
 BuildRequires:  cmake >= 3.9.2
+BuildRequires:  chrpath
 BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig
 BuildRequires:  autoconf
