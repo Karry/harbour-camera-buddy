@@ -15,7 +15,7 @@ Name:       harbour-camera-buddy
 # << macros
 
 Summary:    Camera Buddy for Sailfish OS
-Version:    0.3.0
+Version:    0.4.0
 Release:    1
 Group:      Qt/Qt
 License:    GPL-2.0-or-later
@@ -110,6 +110,9 @@ sha1sum    %{buildroot}%{_bindir}/%{name}
 # << files
 
 %changelog
+* Sun Dec 27 2026 Lukas Karas <lukas.karas@centrum.cz> - 0.4.0-1
+- add Norwegian Bokmål translation
+
 * Mon Mar 16 2026 Lukas Karas <lukas.karas@centrum.cz> - 0.3.0-1
 - button for creating new folder for the download
 - Czech translation
