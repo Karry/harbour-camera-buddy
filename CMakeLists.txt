@@ -267,6 +267,6 @@ install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/dependencies/installroot/lib/libgp
     DESTINATION share/${HARBOUR_APP_NAME}/lib
     FILES_MATCHING PATTERN "*.so")
 
-install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/dependencies/installroot/lib/libgphoto2/2.5.29
+install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/dependencies/installroot/lib/libgphoto2/2.5.34
     DESTINATION share/${HARBOUR_APP_NAME}/lib/libgphoto2
     FILES_MATCHING PATTERN "*.so")

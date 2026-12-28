@@ -57,19 +57,19 @@ ExternalProject_Add(libusb
 set(GPhoto2_LIBRARY
     ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2_port.so
     ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2_port.so.12
-    ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2_port.so.12.0.0
+    ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2_port.so.12.2.0
     ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2.so
     ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2.so.6
-    ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2.so.6.2.0)
+    ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2.so.6.4.0)
 
 ExternalProject_Add(GPhoto2
-    URL "${CMAKE_CURRENT_SOURCE_DIR}/libgphoto2-2.5.29.tar.gz"
-    URL_HASH SHA256=467eaf95e5385e48786ee115802e24ece00f34ae88ac02f5dfa7c836846c6294
+    URL "${CMAKE_CURRENT_SOURCE_DIR}/libgphoto2-2.5.34.tar.gz"
+    URL_HASH SHA256=37b476bf1af073219394210d34904d987b6cb8bfb64d5cc5b6e87c7d453d421a
     INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/installroot"
     CONFIGURE_COMMAND cmake -E env
         "PKG_CONFIG_PATH=<INSTALL_DIR>/lib/pkgconfig"
-        DEFAULT_CAMLIBS=/usr/share/harbour-camera-buddy/lib/libgphoto2/2.5.29
-        DEFAULT_IOLIBS=/usr/share/harbour-camera-buddy/lib/libgphoto2_port/0.12.0
+        DEFAULT_CAMLIBS=/usr/share/harbour-camera-buddy/lib/libgphoto2/2.5.34
+        DEFAULT_IOLIBS=/usr/share/harbour-camera-buddy/lib/libgphoto2_port/0.12.2
         "CFLAGS=-I<INSTALL_DIR>/include"
         "CPPFLAGS=-I<INSTALL_DIR>/include"
         "LDFLAGS=-L<INSTALL_DIR>/lib -Wl,-rpath=/usr/share/harbour-camera-buddy/lib"
