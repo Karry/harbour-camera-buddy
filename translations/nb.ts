@@ -100,12 +100,12 @@ Buddy</translation>
         <translation>Kunne ikke opprette filen: %1</translation>
     </message>
     <message>
-        <location filename="../src/DownloadModel.cpp" line="92"/>
+        <location filename="../src/DownloadModel.cpp" line="86"/>
         <source>Failed to download photo data</source>
         <translation>Kunne ikke laste ned bildedata</translation>
     </message>
     <message>
-        <location filename="../src/DownloadModel.cpp" line="107"/>
+        <location filename="../src/DownloadModel.cpp" line="101"/>
         <source>Exception: %1</source>
         <translation>Unntak: %1</translation>
     </message>
@@ -200,50 +200,77 @@ Buddy</translation>
     </message>
 </context>
 <context>
+    <name>PhotosModel</name>
+    <message>
+        <location filename="../src/PhotosModel.cpp" line="367"/>
+        <source>Failed to list photos: %1</source>
+        <translation>Kunne ikke hente bildelisten: %1</translation>
+    </message>
+</context>
+<context>
     <name>PhotosPage</name>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="55"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="65"/>
         <source>Download to</source>
         <translation>Last ned til</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="134"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="157"/>
         <source>Photos</source>
         <translation>Bilder</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="139"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="162"/>
         <source>Refresh</source>
         <translation>Oppdater</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="151"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="174"/>
         <source>Select All</source>
         <translation>Velg alle</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="147"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="170"/>
         <source>Select JPEGs</source>
         <translation>Velg bilder (JPEG)</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="143"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="166"/>
         <source>Deselect All</source>
         <translation>Fjern alle valg</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="155"/>
-        <location filename="../qml/pages/PhotosPage.qml" line="164"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="39"/>
         <source>Download Selected</source>
         <translation>Last ned utvalg</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="258"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="36"/>
+        <source>Selection incomplete. Refresh to retry.</source>
+        <translation>Ufullstendig utvalg. Oppdater for å prøve igjen.</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/PhotosPage.qml" line="38"/>
+        <source>Preparing selection (%1 left)</source>
+        <translation>Forbereder utvalg (%1 igjen)</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/PhotosPage.qml" line="261"/>
+        <source>Photo details unavailable</source>
+        <translation>Bildedetaljer er ikke tilgjengelige</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/PhotosPage.qml" line="261"/>
+        <source>Loading...</source>
+        <translation>Laster inn...</translation>
+    </message>
+    <message>
+        <location filename="../qml/pages/PhotosPage.qml" line="290"/>
         <source>No photos found</source>
         <translation>Ingen bilder funnet</translation>
     </message>
     <message>
-        <location filename="../qml/pages/PhotosPage.qml" line="259"/>
+        <location filename="../qml/pages/PhotosPage.qml" line="291"/>
         <source>Pull down to refresh</source>
         <translation>Trekk ned for å oppdatere</translation>
     </message>
@@ -251,7 +278,10 @@ Buddy</translation>
 <context>
     <name>QObject</name>
     <message>
-        <location filename="../src/PhotosModel.cpp" line="225"/>
+        <location filename="../src/PhotosModel.cpp" line="362"/>
+        <location filename="../src/PhotosModel.cpp" line="412"/>
+        <location filename="../src/PhotosModel.cpp" line="455"/>
+        <location filename="../src/PhotosModel.cpp" line="501"/>
         <source>Camera not available or not connected</source>
         <translation type="unfinished">Kameraet er ikke tilgjengelig eller tilkoblet</translation>
     </message>

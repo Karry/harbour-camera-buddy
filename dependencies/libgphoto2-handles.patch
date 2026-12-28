@@ -1,0 +1,414 @@
+diff --git a/camlibs/ptp2/library.c b/camlibs/ptp2/library.c
+index 7bf2391..32ee2b5 100644
+--- a/camlibs/ptp2/library.c
++++ b/camlibs/ptp2/library.c
+@@ -3398,5 +3398,5 @@ static void log_objectinfo(PTPParams *params, PTPObjectInfo *oi);
+ 
+ static int
+-append_folder_from_handle (Camera *camera, uint32_t storage, uint32_t handle, char *folder)
++append_folder_from_handle (Camera *camera, uint32_t storage, uint32_t handle, char *folder, size_t remaining)
+ {
+ 	PTPObject	*ob;
+@@ -3404,11 +3404,14 @@ append_folder_from_handle (Camera *camera, uint32_t storage, uint32_t handle, ch
+ 
+ 	GP_LOG_D ("(%x,%x,%s)", storage, handle, folder);
+-	if (handle == PTP_HANDLER_ROOT)
++	if (handle == PTP_HANDLER_ROOT || handle == PTP_HANDLER_SPECIAL)
+ 		return GP_OK;
+ 
+ 	C_PTP (ptp_object_want (params, handle, PTPOBJECT_PARENTOBJECT_LOADED|PTPOBJECT_OBJECTINFO_LOADED, &ob)); // refresh
+-	CR (append_folder_from_handle (camera, storage, ob->oi.ParentObject, folder));
++	size_t length = strlen (ob->oi.Filename) + 1;
++	if (length >= remaining)
++		return GP_ERROR_CORRUPTED_DATA;
++	CR (append_folder_from_handle (camera, storage, ob->oi.ParentObject, folder, remaining - length));
+ 	/* re-fetch invalidated ob cache pointer */
+-	ptp_find_object_in_cache(params, handle, &ob);
++	C_PTP (ptp_find_object_in_cache(params, handle, &ob));
+ 	strcat (folder, "/");
+ 	strcat (folder, ob->oi.Filename);
+@@ -3424,7 +3427,9 @@ find_object_path (Camera *camera, PTPObject **ob, CameraFilePath *path)
+ 	strncpy  (path->name,  (*ob)->oi.Filename, sizeof(path->name));
+ 	sprintf (path->folder,"/"STORAGE_FOLDER_PREFIX"%08lx",(unsigned long)(*ob)->oi.StorageID);
+-	CR (append_folder_from_handle (camera, (*ob)->oi.StorageID, (*ob)->oi.ParentObject, path->folder));
++	CR (append_folder_from_handle (camera, (*ob)->oi.StorageID, (*ob)->oi.ParentObject, path->folder,
++				       sizeof (path->folder) - strlen (path->folder)));
+ 	/* re-fetch invalidated ob cache pointer */
+-	CR (ptp_find_object_in_cache (&camera->pl->params, handle, ob));
++	if (ptp_find_object_in_cache (&camera->pl->params, handle, ob) != PTP_RC_OK)
++		return GP_ERROR_FILE_NOT_FOUND;
+ 	return GP_OK;
+ }
+@@ -8633,10 +8638,7 @@ ptp_exit_camerafile_handler (PTPDataHandler *handler) {
+ 
+ static int
+-read_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+-		CameraFileType type,
+-		uint64_t offset64, char *buf, uint64_t *size64,
+-		void *data, GPContext *context)
++object_read (Camera *camera, uint32_t handle, uint64_t offset64, char *buf,
++	     uint64_t *size64, GPContext *context)
+ {
+-	Camera *camera = data;
+ 	PTPParams *params = &camera->pl->params;
+ 	/* Note that "image" points to unsigned chars whereas all the other
+@@ -8649,6 +8651,4 @@ read_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 	 * (TODO for Marcus and 2.2 ;)
+ 	 */
+-	uint32_t handle;
+-	uint32_t storage;
+ 	uint64_t obj_size;
+ 	uint32_t offset32 = offset64, size32 = *size64;
+@@ -8658,5 +8658,4 @@ read_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 
+ 	C_PARAMS_MSG (*size64 <= 0xffffffff, "size exceeds 32bit");
+-	C_PARAMS_MSG (strcmp (folder, "/special"), "file not found");
+ 
+ 	if (!ptp_operation_issupported(params, PTP_OC_GetPartialObject) &&
+@@ -8673,15 +8672,7 @@ read_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 	}
+ 
+-	CR (find_storage_and_handle_from_path(params, folder, &storage, &handle));
+-	handle = find_child(params, filename, storage, handle, &ob);
+-	if (handle == PTP_HANDLER_SPECIAL) {
+-		gp_context_error (context, _("File '%s/%s' does not exist."), folder, filename);
+-		return GP_ERROR_BAD_PARAMETERS;
+-	}
+-	GP_LOG_D ("Reading %u bytes from file '%s' at offset %lu.", size32, filename, offset64);
+-	switch (type) {
+-	default:
+-		return GP_ERROR_NOT_SUPPORTED;
+-	case GP_FILE_TYPE_NORMAL: {
++	C_PTP (ptp_object_want (params, handle, PTPOBJECT_OBJECTINFO_LOADED, &ob));
++	GP_LOG_D ("Reading %u bytes from file '%s' at offset %lu.", size32, ob->oi.Filename, offset64);
++	{
+ 		uint16_t	ret;
+ 		unsigned char	*xdata;
+@@ -8750,10 +8741,31 @@ read_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 				ob->canon_flags &= ~0x20;
+ 		}
+-		}
+-		break;
+ 	}
+ 	return GP_OK;
+ }
+ 
++static int
++read_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
++		CameraFileType type, uint64_t offset, char *buf, uint64_t *size,
++		void *data, GPContext *context)
++{
++	Camera *camera = data;
++	PTPParams *params = &camera->pl->params;
++	uint32_t handle, storage;
++	SET_CONTEXT_P(params, context);
++	C_PARAMS_MSG (strcmp (folder, "/special"), "file not found");
++	if (type != GP_FILE_TYPE_NORMAL)
++		return GP_ERROR_NOT_SUPPORTED;
++	CR (find_storage_and_handle_from_path(params, folder, &storage, &handle));
++	handle = find_child(params, filename, storage, handle, NULL);
++	if (handle == PTP_HANDLER_SPECIAL) {
++		gp_context_error (context, _("File '%s/%s' does not exist."), folder, filename);
++		return GP_ERROR_BAD_PARAMETERS;
++	}
++	return object_read (camera, handle, offset, buf, size, context);
++}
++
++static int object_get (Camera *, uint32_t, CameraFileType, CameraFile *, GPContext *);
++
+ static int
+ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+@@ -8772,7 +8784,5 @@ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 	 */
+ 	uint32_t handle;
+-	uint64_t size;
+ 	uint32_t storage;
+-	PTPObject *ob;
+ 	PTPParams *params = &camera->pl->params;
+ 
+@@ -8795,9 +8805,20 @@ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 
+ 	CR (find_storage_and_handle_from_path(params, folder, &storage, &handle));
+-	handle = find_child(params, filename, storage, handle, &ob);
++	handle = find_child(params, filename, storage, handle, NULL);
+ 	if (handle == PTP_HANDLER_SPECIAL) {
+ 		gp_context_error (context, _("File '%s/%s' does not exist."), folder, filename);
+ 		return GP_ERROR_BAD_PARAMETERS;
+ 	}
++	return object_get (camera, handle, type, file, context);
++}
++
++static int
++object_get (Camera *camera, uint32_t handle, CameraFileType type, CameraFile *file, GPContext *context)
++{
++	PTPParams *params = &camera->pl->params;
++	PTPObject *ob;
++	uint64_t size;
++	SET_CONTEXT_P(params, context);
++	C_PTP (ptp_object_want (params, handle, PTPOBJECT_OBJECTINFO_LOADED, &ob));
+ 	if (ob->oi.ModificationDate != 0)
+ 		gp_file_set_mtime (file, ob->oi.ModificationDate);
+@@ -8805,5 +8826,5 @@ get_file_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 		gp_file_set_mtime (file, ob->oi.CaptureDate);
+ 
+-	GP_LOG_D ("Getting file '%s'.", filename);
++	GP_LOG_D ("Getting file '%s'.", ob->oi.Filename);
+ 	switch (type) {
+ 	case	GP_FILE_TYPE_EXIF: {
+@@ -9269,4 +9290,73 @@ set_info_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ }
+ 
++static int
++unsupported_handle_filter (uint16_t ret)
++{
++	return ret == PTP_RC_ParameterNotSupported || ret == PTP_RC_InvalidStorageId ||
++	       ret == PTP_RC_InvalidParameter || ret == PTP_RC_SpecificationByFormatUnsupported;
++}
++
++static int
++list_handles (Camera *camera, uint32_t **handles, uint32_t *count, GPContext *context)
++{
++	PTPParams *params = &camera->pl->params;
++	PTPObjectHandles objects = {0};
++	SET_CONTEXT_P(params, context);
++	if (!ptp_operation_issupported (params, PTP_OC_GetObjectHandles) ||
++	    !ptp_operation_issupported (params, PTP_OC_GetObjectInfo))
++		return GP_ERROR_NOT_SUPPORTED;
++
++	/* Association zero includes every descendant. Sony can hang on the
++	 * all-stores wildcard; use explicit stores as in camera_init. */
++	int sony = params->deviceinfo.VendorExtensionID == PTP_VENDOR_SONY;
++	uint16_t ret = PTP_RC_OK;
++	if (!sony)
++		ret = ptp_getobjecthandles_strict (params, PTP_HANDLER_SPECIAL, 0, 0, &objects);
++	if (sony || unsupported_handle_filter (ret)) {
++		if (!params->storageids.len)
++			return GP_ERROR_NOT_SUPPORTED;
++		for_each (uint32_t *, sid, params->storageids) {
++			PTPObjectHandles store = {0};
++			if (*sid == 0x80000001)
++				continue;
++			ret = ptp_getobjecthandles_strict (params, *sid, 0, 0, &store);
++			if (ret != PTP_RC_OK)
++				break;
++			if (store.len)
++				array_append (&objects, &store);
++		}
++	}
++	if (ret != PTP_RC_OK) {
++		free_array (&objects);
++		if (unsupported_handle_filter (ret))
++			return GP_ERROR_NOT_SUPPORTED;
++		C_PTP (ret);
++	}
++	free_array_recusive (&params->objects, ptp_free_object);
++	*handles = objects.val;
++	*count = objects.len;
++	return GP_OK;
++}
++
++static int file_info_from_object (Camera *, PTPObject *, CameraFileInfo *);
++
++static int
++object_info (Camera *camera, uint32_t handle, CameraFilePath *path,
++	     CameraFileInfo *info, int *is_folder, GPContext *context)
++{
++	PTPParams *params = &camera->pl->params;
++	PTPObject *ob;
++	SET_CONTEXT_P(params, context);
++	C_PTP (ptp_object_want (params, handle, PTPOBJECT_OBJECTINFO_LOADED, &ob));
++	*is_folder = ob->oi.ObjectFormat == PTP_OFC_Association;
++	if (*is_folder)
++		return GP_OK;
++	if (!ob->oi.Filename || !ob->oi.Filename[0] || !strcmp (ob->oi.Filename, "<none>") ||
++	    strlen (ob->oi.Filename) >= sizeof (path->name))
++		return GP_ERROR_CORRUPTED_DATA;
++	CR (find_object_path (camera, &ob, path));
++	return file_info_from_object (camera, ob, info);
++}
++
+ static int
+ get_info_func (CameraFilesystem *fs, const char *folder, const char *filename,
+@@ -9287,4 +9377,12 @@ get_info_func (CameraFilesystem *fs, const char *folder, const char *filename,
+ 		return GP_ERROR;
+ 
++	return file_info_from_object (camera, ob, info);
++}
++
++static int
++file_info_from_object (Camera *camera, PTPObject *ob, CameraFileInfo *info)
++{
++	PTPParams *params = &camera->pl->params;
++	uint32_t handle = ob->oid;
+ 	info->file.fields = GP_FILE_INFO_SIZE|GP_FILE_INFO_TYPE|GP_FILE_INFO_MTIME;
+ 	info->file.size   = ob->oi.ObjectSize;
+@@ -9569,4 +9667,8 @@ camera_init (Camera *camera, GPContext *context)
+ 	camera->functions->list_config = camera_list_config;
+ 	camera->functions->wait_for_event = camera_wait_for_event;
++	camera->functions->list_handles = list_handles;
++	camera->functions->object_info = object_info;
++	camera->functions->object_get = object_get;
++	camera->functions->object_read = object_read;
+ 
+ 	/* We need some data that we pass around */
+diff --git a/camlibs/ptp2/ptp.c b/camlibs/ptp2/ptp.c
+index da8a339..101b08c 100644
+--- a/camlibs/ptp2/ptp.c
++++ b/camlibs/ptp2/ptp.c
+@@ -2143,4 +2143,16 @@ ptp_getobjecthandles (PTPParams* params, uint32_t storage,
+ 			uint32_t objectformatcode, uint32_t associationOH,
+ 			PTPObjectHandles* objecthandles)
++{
++	uint16_t ret = ptp_getobjecthandles_strict (params, storage, objectformatcode, associationOH, objecthandles);
++	/* Preserve the legacy all-stores workaround for existing callers only. */
++	if (storage == PTP_HANDLER_SPECIAL && !objectformatcode && !associationOH)
++		return PTP_RC_OK;
++	return ret;
++}
++
++uint16_t
++ptp_getobjecthandles_strict (PTPParams* params, uint32_t storage,
++			     uint32_t objectformatcode, uint32_t associationOH,
++			     PTPObjectHandles* objecthandles)
+ {
+ 	PTPContainer	ptp;
+@@ -2155,15 +2167,7 @@ ptp_getobjecthandles (PTPParams* params, uint32_t storage,
+ 	ret=ptp_transaction(params, &ptp, PTP_DP_GETDATA, 0, &data, &size);
+ 	if (ret == PTP_RC_OK) {
+-		ptp_unpack_ArrayU32(params, data, size, objecthandles);
+-	} else {
+-		if (	(storage == 0xffffffff) &&
+-			(objectformatcode == 0) &&
+-			(associationOH == 0)
+-		) {
+-			/* When we query all object handles on all stores and
+-			 * get an error -> just handle it as "0 handles".
+-			 */
+-			ret = PTP_RC_OK;
+-		}
++		uint32_t offset = 0;
++		if (!ptp_unpack_uint32_t_array (params, data, &offset, size, &objecthandles->val, &objecthandles->len))
++			ret = PTP_ERROR_IO;
+ 	}
+ 	free(data);
+diff --git a/camlibs/ptp2/ptp.h b/camlibs/ptp2/ptp.h
+index 4238897..749992f 100644
+--- a/camlibs/ptp2/ptp.h
++++ b/camlibs/ptp2/ptp.h
+@@ -4163,4 +4163,5 @@ uint16_t ptp_getstorageinfo 	(PTPParams* params, uint32_t storageid,
+ #define ptp_formatstore(params,storageid) ptp_generic_no_data(params,PTP_OC_FormatStore,1,storageid)
+ 
++uint16_t ptp_getobjecthandles_strict (PTPParams *, uint32_t, uint32_t, uint32_t, PTPObjectHandles *);
+ uint16_t ptp_getobjecthandles 	(PTPParams* params, uint32_t storage,
+ 				uint32_t objectformatcode,
+diff --git a/gphoto2/gphoto2-camera.h b/gphoto2/gphoto2-camera.h
+index e402e16..2b8bbc2 100644
+--- a/gphoto2/gphoto2-camera.h
++++ b/gphoto2/gphoto2-camera.h
+@@ -310,8 +310,8 @@ typedef struct _CameraFunctions {
+ 	CameraWaitForEvent wait_for_event;	/**< \brief Wait for a specific event from the camera */
+ 	/* Reserved space to use in the future without changing the struct size */
+-	void *reserved1;			/**< \brief reserved for future use */
+-	void *reserved2;			/**< \brief reserved for future use */
+-	void *reserved3;			/**< \brief reserved for future use */
+-	void *reserved4;			/**< \brief reserved for future use */
++	int (*list_handles) (Camera *, uint32_t **, uint32_t *, GPContext *);
++	int (*object_info) (Camera *, uint32_t, CameraFilePath *, CameraFileInfo *, int *, GPContext *);
++	int (*object_get) (Camera *, uint32_t, CameraFileType, CameraFile *, GPContext *);
++	int (*object_read) (Camera *, uint32_t, uint64_t, char *, uint64_t *, GPContext *);
+ 	void *reserved5;			/**< \brief reserved for future use */
+ 	void *reserved6;			/**< \brief reserved for future use */
+@@ -415,4 +415,12 @@ int gp_camera_get_storageinfo    (Camera *camera, CameraStorageInformation**,
+ 
+ 
++/* Camera Buddy: optional object access without populating the filename cache.
++ * Handles are in device order, across all stores, and include associations.
++ * The caller frees the returned array with free(). */
++int gp_camera_list_handles (Camera *, uint32_t **handles, uint32_t *count, GPContext *);
++int gp_camera_object_info (Camera *, uint32_t handle, CameraFilePath *, CameraFileInfo *, int *is_folder, GPContext *);
++int gp_camera_object_get (Camera *, uint32_t handle, CameraFileType, CameraFile *, GPContext *);
++int gp_camera_object_read (Camera *, uint32_t handle, uint64_t offset, char *, uint64_t *size, GPContext *);
++
+ /** \name Operations on folders
+  * @{
+diff --git a/libgphoto2/gphoto2-camera.c b/libgphoto2/gphoto2-camera.c
+index 8e8c728..c32a1fd 100644
+--- a/libgphoto2/gphoto2-camera.c
++++ b/libgphoto2/gphoto2-camera.c
+@@ -1451,4 +1451,63 @@ gp_camera_wait_for_event (Camera *camera, int timeout,
+ }
+ 
++int
++gp_camera_list_handles (Camera *camera, uint32_t **handles, uint32_t *count, GPContext *context)
++{
++	C_PARAMS (camera && handles && count);
++	CHECK_INIT (camera, context);
++	if (!camera->functions->list_handles) {
++		CAMERA_UNUSED (camera, context);
++		return GP_ERROR_NOT_SUPPORTED;
++	}
++	CHECK_RESULT_OPEN_CLOSE (camera, camera->functions->list_handles (camera, handles, count, context), context);
++	CAMERA_UNUSED (camera, context);
++	return GP_OK;
++}
++
++int
++gp_camera_object_info (Camera *camera, uint32_t handle, CameraFilePath *path,
++		       CameraFileInfo *info, int *is_folder, GPContext *context)
++{
++	C_PARAMS (camera && handle && path && info && is_folder);
++	CHECK_INIT (camera, context);
++	if (!camera->functions->object_info) {
++		CAMERA_UNUSED (camera, context);
++		return GP_ERROR_NOT_SUPPORTED;
++	}
++	memset (info, 0, sizeof (*info));
++	CHECK_RESULT_OPEN_CLOSE (camera, camera->functions->object_info (camera, handle, path, info, is_folder, context), context);
++	CAMERA_UNUSED (camera, context);
++	return GP_OK;
++}
++
++int
++gp_camera_object_get (Camera *camera, uint32_t handle, CameraFileType type, CameraFile *file, GPContext *context)
++{
++	C_PARAMS (camera && handle && file);
++	CHECK_INIT (camera, context);
++	if (!camera->functions->object_get) {
++		CAMERA_UNUSED (camera, context);
++		return GP_ERROR_NOT_SUPPORTED;
++	}
++	CR (camera, gp_file_clean (file), context);
++	CHECK_RESULT_OPEN_CLOSE (camera, camera->functions->object_get (camera, handle, type, file, context), context);
++	CAMERA_UNUSED (camera, context);
++	return GP_OK;
++}
++
++int
++gp_camera_object_read (Camera *camera, uint32_t handle, uint64_t offset, char *buf, uint64_t *size, GPContext *context)
++{
++	C_PARAMS (camera && handle && buf && size);
++	CHECK_INIT (camera, context);
++	if (!camera->functions->object_read) {
++		CAMERA_UNUSED (camera, context);
++		return GP_ERROR_NOT_SUPPORTED;
++	}
++	CHECK_RESULT_OPEN_CLOSE (camera, camera->functions->object_read (camera, handle, offset, buf, size, context), context);
++	CAMERA_UNUSED (camera, context);
++	return GP_OK;
++}
++
+ /**
+  * Lists the files in supplied \c folder.
+diff --git a/libgphoto2/libgphoto2.sym b/libgphoto2/libgphoto2.sym
+index 043a1f4..830c08a 100644
+--- a/libgphoto2/libgphoto2.sym
++++ b/libgphoto2/libgphoto2.sym
+@@ -26,4 +26,8 @@ gp_camera_folder_delete_all
+ gp_camera_folder_list_files
+ gp_camera_folder_list_folders
++gp_camera_list_handles
++gp_camera_object_info
++gp_camera_object_get
++gp_camera_object_read
+ gp_camera_folder_make_dir
+ gp_camera_folder_put_file

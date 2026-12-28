@@ -37,6 +37,7 @@ BuildRequires:  pkgconfig
 BuildRequires:  autoconf
 BuildRequires:  automake
 BuildRequires:  libtool
+BuildRequires:  patch
 BuildRequires:  gettext-devel
 
 %description

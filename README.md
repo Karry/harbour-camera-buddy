@@ -25,14 +25,14 @@ It may explode! You have been warned.
 ## Features
 
 - **Camera Detection**: Automatically detect connected DSLR cameras
-- **Photo Browsing**: View photos stored on your camera
-- **Batch Download**: Select and download multiple photos at once
+- **Photo Browsing**: On compatible PTP cameras, file details and thumbnails load as you scroll. Photos appear in reverse camera order, which is not always newest first. The count can decrease as folders are identified. Other cameras use the regular folder scan.
+- **Batch Download**: Select and download multiple photos at once. Select All and Select JPEGs resolve file details in the background before enabling download.
 - **Progress Tracking**: Monitor download progress in real-time
 - **SailfishOS Native**: Built specifically for SailfishOS with native UI components
 
 ## Dependencies
 
-- GPhoto2 library (for camera communication)
+- Bundled GPhoto2 library (the build uses `patch` to add PTP object access)
 - libusb (USB camera support)
 - Qt5 (Core, DBus, Multimedia, Qml, Quick, Svg)
 - SailfishApp framework

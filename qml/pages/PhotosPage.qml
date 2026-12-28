@@ -28,6 +28,16 @@ Page {
     property int cameraIndex: -1
     property string cameraName: ""
     property alias photosModel: photosModel
+    readonly property bool hasSelection: !photosModel.loadError &&
+                                         (photosModel.selectedCount > 0 || photosModel.pendingSelectionCount > 0)
+    readonly property bool canDownload: hasSelection && photosModel.pendingSelectionCount === 0
+    readonly property string downloadText: {
+        if (photosModel.selectionFailed)
+            return qsTr("Selection incomplete. Refresh to retry.")
+        if (photosModel.pendingSelectionCount > 0)
+            return qsTr("Preparing selection (%1 left)").arg(photosModel.pendingSelectionCount)
+        return qsTr("Download Selected") + " (" + photosModel.selectedCount + ")"
+    }
 
     allowedOrientations: Orientation.All
 
@@ -125,10 +135,23 @@ Page {
         return true
     }
 
+    Label {
+        id: loadError
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: parent.width - 2 * Theme.horizontalPageMargin
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.Wrap
+        visible: photosModel.count > 0 && !!photosModel.loadError
+        text: photosModel.loadError
+        color: Theme.highlightColor
+    }
+
     SilicaListView {
         id: listView
         anchors.fill: parent
+        anchors.topMargin: loadError.visible ? loadError.height + Theme.paddingMedium : 0
         model: photosModel
+        cacheBuffer: 0
 
         header: PageHeader {
             title: qsTr("Photos") + " (" + photosModel.count + ")"
@@ -152,16 +175,18 @@ Page {
                 onClicked: photosModel.selectAll(true)
             }
             MenuItem {
-                text: qsTr("Download Selected") + " (" + photosModel.selectedCount + ")"
-                visible: photosModel.selectedCount > 0
+                text: photosPage.downloadText
+                visible: photosPage.hasSelection
+                enabled: photosPage.canDownload
                 onClicked: downloadSelected()
             }
         }
 
         PushUpMenu {
-            visible: photosModel.selectedCount > 0
+            visible: photosPage.hasSelection
             MenuItem {
-                text: qsTr("Download Selected") + " (" + photosModel.selectedCount + ")"
+                text: photosPage.downloadText
+                enabled: photosPage.canDownload
                 onClicked: downloadSelected()
             }
         }
@@ -174,6 +199,11 @@ Page {
             height: Theme.itemSizeMedium
 
             onClicked: photosModel.toggleSelection(index)
+            Component.onCompleted: photosModel.loadThumbnail(index)
+            Component.onDestruction: {
+                if (photosModel && index >= 0)
+                    photosModel.cancelThumbnail(index)
+            }
 
             Row {
                 anchors.fill: parent
@@ -195,14 +225,15 @@ Page {
 
                         BusyIndicator {
                             anchors.centerIn: parent
-                            running: !model.thumbnailAvailable
+                            running: !model.thumbnailAvailable && !model.thumbnailFailed
+                                     && !model.metadataFailed && !photosModel.loadError
                             size: BusyIndicatorSize.Small
                         }
 
-                        Component.onCompleted: {
-                            if (!model.thumbnailAvailable) {
-                                photosModel.loadThumbnail(index)
-                            }
+                        Image {
+                            anchors.centerIn: parent
+                            source: "image://theme/icon-s-clear"
+                            visible: model.thumbnailFailed || model.metadataFailed
                         }
                     }
 
@@ -226,14 +257,15 @@ Page {
                     width: parent.width - Theme.itemSizeSmall - Theme.paddingMedium - checkbox.width - Theme.paddingMedium
 
                     Label {
-                        text: model.name
+                        text: model.name || (model.metadataFailed || photosModel.loadError
+                                             ? qsTr("Photo details unavailable") : qsTr("Loading..."))
                         color: listItem.highlighted ? Theme.highlightColor : Theme.primaryColor
                         truncationMode: TruncationMode.Fade
                         width: parent.width
                     }
 
                     Label {
-                        text: model.sizeString + " • " + Qt.formatDateTime(model.dateTime, "dd.MM.yyyy hh:mm")
+                        text: model.name ? model.sizeString + " • " + Qt.formatDateTime(model.dateTime, "dd.MM.yyyy hh:mm") : ""
                         color: listItem.highlighted ? Theme.secondaryHighlightColor : Theme.secondaryColor
                         font.pixelSize: Theme.fontSizeExtraSmall
                         truncationMode: TruncationMode.Fade
@@ -255,7 +287,7 @@ Page {
 
         ViewPlaceholder {
             enabled: listView.count === 0 && !photosModel.loading
-            text: qsTr("No photos found")
+            text: photosModel.loadError || qsTr("No photos found")
             hintText: qsTr("Pull down to refresh")
         }
 

@@ -78,13 +78,7 @@ public:
                 return;
             }
 
-            if (!downloadPhotoData(
-                cameraPtr->camera,
-                cameraPtr->context,
-                item.photo->folder,
-                item.photo->name,
-                item.photo->size,
-                file)) {
+            if (!downloadPhotoData(cameraPtr->camera, cameraPtr->context, *item.photo, file)) {
 
                 file.close();
                 file.remove();
@@ -110,7 +104,10 @@ public:
     }
 
 private:
-    bool downloadPhotoData(Camera* camera, GPContext* context, const QString& folder, const QString& filename, uint64_t file_size, QFile &target) {
+    bool downloadPhotoData(Camera* camera, GPContext* context, const PhotoInfo &photo, QFile &target) {
+        const auto &folder = photo.folder;
+        const auto &filename = photo.name;
+        const uint64_t file_size = photo.size;
         // try to read using gp_camera_file_read first to handle large files
         qDebug() << "Using" << downloadChunk << "bytes download chunk for" << folder + "/" + filename;
         QByteArray buff(static_cast<int>(downloadChunk), Qt::Initialization::Uninitialized);
@@ -118,22 +115,23 @@ private:
         uint64_t retrieved = 0;
         while (true) {
             uint64_t size = buff.size();
-            ret = gp_camera_file_read(camera, folder.toUtf8().constData(), filename.toUtf8().constData(),
-                GP_FILE_TYPE_NORMAL, retrieved, buff.data(), &size, context);
+            ret = photo.handle
+                ? gp_camera_object_read(camera, photo.handle, retrieved, buff.data(), &size, context)
+                : gp_camera_file_read(camera, folder.toUtf8().constData(), filename.toUtf8().constData(),
+                                      GP_FILE_TYPE_NORMAL, retrieved, buff.data(), &size, context);
 
             if (ret==GP_ERROR_NOT_SUPPORTED) {
-                qWarning() << "gp_camera_file_read not supported, falling back to gp_camera_file_get";
-                break; // fallback to gp_camera_file_get
+                qWarning() << "Partial reads not supported, falling back to whole file download";
+                break;
             }
             if (ret != GP_OK) {
-                qWarning() << "gp_camera_file_read failed for" << folder + "/" + filename << ", gphoto2 error code:" << ret;
+                qWarning() << "Partial read failed for" << photo.fullPath << ", gphoto2 error code:" << ret;
                 return false;
             }
             if (size == 0) {
-                if (retrieved != file_size) {
-                    qWarning() << "gp_camera_file_read returned" << retrieved << "bytes for file" << folder + "/" + filename << "but expected" << file_size;
-                } else {
-                    qDebug() << "gp_camera_file_read returned" << retrieved << "bytes for file" << folder + "/" + filename;
+                if (file_size && retrieved != file_size) {
+                    qWarning() << "Read" << retrieved << "bytes for" << photo.fullPath << "but expected" << file_size;
+                    return false;
                 }
                 return true; // completed
             }
@@ -161,30 +159,30 @@ private:
             return false;
         }
 
-        ret = gp_camera_file_get(camera, folder.toUtf8().constData(), filename.toUtf8().constData(),
-                                GP_FILE_TYPE_NORMAL, file, context);
+        ret = photo.handle
+            ? gp_camera_object_get(camera, photo.handle, GP_FILE_TYPE_NORMAL, file, context)
+            : gp_camera_file_get(camera, folder.toUtf8().constData(), filename.toUtf8().constData(),
+                                 GP_FILE_TYPE_NORMAL, file, context);
 
-        QByteArray data;
+        bool success = false;
         if (ret == GP_OK) {
             const char* fileData = nullptr;
             unsigned long fileSize = 0;
             if (gp_file_get_data_and_size(file, &fileData, &fileSize) == GP_OK) {
-                data = QByteArray(fileData, fileSize);
-                if (data.size() != target.write(data)) {
-                    qWarning() << "Failed to write complete file";
-                    return false;
+                success = (!file_size || fileSize == file_size) && target.seek(0) &&
+                          target.write(fileData, fileSize) == static_cast<qint64>(fileSize);
+                if (!success) {
+                    qWarning() << "Failed to download complete file" << photo.fullPath;
                 }
             } else {
                 qWarning() << "Failed to get photo data and size for" << folder + "/" + filename;
-                return false;
             }
         } else {
             qWarning() << "Failed to get photo file for" << folder + "/" + filename << ", gphoto2 error code:" << ret;
-            return false;
         }
 
         gp_file_free(file);
-        return true;
+        return success;
     }
 };
 

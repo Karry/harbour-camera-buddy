@@ -22,24 +22,28 @@
 #include <CameraModel.h>
 
 #include <QDateTime>
+#include <QPersistentModelIndex>
 #include <QSize>
 
 #include <gphoto2/gphoto2.h>
 
 struct PhotoInfo {
+    uint32_t handle = 0; // Zero uses the filename-based driver API.
     QString name;
     QString folder;
     QString fullPath;
     QDateTime dateTime;
-    qint64 size;
+    qint64 size = 0;
     QString mimeType;
     QSize dimensions;
-    bool selected;
-    bool thumbnailAvailable;
+    bool selected = false;
+    bool selectIfJpeg = false;
+    bool metadataFailed = false;
+    bool thumbnailAvailable = false;
+    bool thumbnailFailed = false;
     QByteArray thumbnailData;
 
-    PhotoInfo() : size(0), selected(false), thumbnailAvailable(false) {}
-
+    bool needsSelectionInfo() const { return name.isEmpty() && (selected || selectIfJpeg); }
     QString toString() const;
     QString sizeString() const;
 };
@@ -52,6 +56,9 @@ class PhotosModel: public QAbstractListModel {
     Q_PROPERTY(bool loading READ isLoading NOTIFY loadingChanged)
     Q_PROPERTY(int count READ rowCount NOTIFY countChanged)
     Q_PROPERTY(int selectedCount READ getSelectedCount NOTIFY selectedCountChanged)
+    Q_PROPERTY(int pendingSelectionCount READ pendingSelectionCount NOTIFY selectedCountChanged)
+    Q_PROPERTY(bool selectionFailed READ selectionFailed NOTIFY selectedCountChanged)
+    Q_PROPERTY(QString loadError READ loadError NOTIFY loadErrorChanged)
     Q_PROPERTY(QString cameraName READ getCameraName NOTIFY cameraNameChanged)
 
 public slots:
@@ -61,11 +68,13 @@ public slots:
     void selectPhoto(int index, bool select = true);
     void toggleSelection(int index);
     void loadThumbnail(int index);
+    void cancelThumbnail(int index);
 
 signals:
     void loadingChanged();
     void countChanged();
     void selectedCountChanged();
+    void loadErrorChanged();
     void cameraNameChanged();
     void thumbnailLoaded(int index);
     void error(const QString &message);
@@ -90,7 +99,9 @@ public:
         SelectedRole = Qt::UserRole + 8,
         ThumbnailAvailableRole = Qt::UserRole + 9,
         ThumbnailDataRole = Qt::UserRole + 10,
-        ThumbnailBase64Role = Qt::UserRole + 11
+        ThumbnailBase64Role = Qt::UserRole + 11,
+        MetadataFailedRole = Qt::UserRole + 12,
+        ThumbnailFailedRole = Qt::UserRole + 13
     };
     Q_ENUM(Roles)
 
@@ -101,27 +112,34 @@ public:
     Q_INVOKABLE bool setData(const QModelIndex &index, const QVariant &value, int role) override;
 
     Q_INVOKABLE bool isLoading() const { return loading; }
-    Q_INVOKABLE int getSelectedCount() const;
+    Q_INVOKABLE int getSelectedCount() const { return selectedCount; }
+    int pendingSelectionCount() const { return pendingSelections; }
+    bool selectionFailed() const { return failedSelections > 0; }
+    QString loadError() const { return loadErrorMessage; }
     Q_INVOKABLE QString getCameraName() const { return cameraName; }
     Q_INVOKABLE QSharedPointer<PhotoInfo> getPhotoAt(int index) const;
     Q_INVOKABLE QVariantList getSelectedPhotos() const;
     Q_INVOKABLE QVariant getCamera() const;
     Q_INVOKABLE void setCamera(const QVariant &cameraVariant);
 
-
 private:
-    void loadPhotosFromCamera();
-    QList<QSharedPointer<PhotoInfo>> scanCameraFolders(Camera* camera, GPContext* context);
-    QList<QSharedPointer<PhotoInfo>> scanFolder(Camera* camera, GPContext* context, const QString& folder);
-    PhotoInfo getPhotoInfo(Camera* camera, GPContext* context, const QString& folder, const QString& filename);
+    void loadNext();
+    void loadMetadata(int row);
+    void loadPreview(int row);
+    void fail(const QString &message);
+    void setSelection(int row, bool select, bool ifJpeg = false);
+    void selectMatching(bool select, bool onlyJpegs);
 
-    static QByteArray loadThumbnailData(Camera* camera, GPContext* context, const QString& folder, const QString& filename);
-
-private:
     QList<QSharedPointer<PhotoInfo>> photos;
     QSharedPointer<CameraDevice> camera;
     QString cameraName;
-    bool loading;
-    QMutex loadMutex;
-    QTimer* thumbnailTimer;
+    QString loadErrorMessage;
+    QSharedPointer<std::atomic_bool> cancelled;
+    QList<QPersistentModelIndex> previews;
+    bool loading = false;
+    bool taskActive = false;
+    int selectedCount = 0;
+    int pendingSelections = 0;
+    int failedSelections = 0;
+    int selectionCursor = 0;
 };

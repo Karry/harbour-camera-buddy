@@ -54,6 +54,9 @@ ExternalProject_Add(libusb
 # ==================================================================================================
 # GPhoto2
 
+find_program(PATCH_EXECUTABLE NAMES patch REQUIRED)
+set(GPhoto2_PATCH "${CMAKE_CURRENT_SOURCE_DIR}/libgphoto2-handles.patch")
+
 set(GPhoto2_LIBRARY
     ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2_port.so
     ${CMAKE_CURRENT_BINARY_DIR}/installroot/lib/libgphoto2_port.so.12
@@ -65,6 +68,7 @@ set(GPhoto2_LIBRARY
 ExternalProject_Add(GPhoto2
     URL "${CMAKE_CURRENT_SOURCE_DIR}/libgphoto2-2.5.34.tar.gz"
     URL_HASH SHA256=37b476bf1af073219394210d34904d987b6cb8bfb64d5cc5b6e87c7d453d421a
+    PATCH_COMMAND ${PATCH_EXECUTABLE} -p1 --batch --forward -i "${GPhoto2_PATCH}"
     INSTALL_DIR "${CMAKE_CURRENT_BINARY_DIR}/installroot"
     CONFIGURE_COMMAND cmake -E env
         "PKG_CONFIG_PATH=<INSTALL_DIR>/lib/pkgconfig"
@@ -79,6 +83,13 @@ ExternalProject_Add(GPhoto2
     TEST_COMMAND ""
     BUILD_BYPRODUCTS ${GPhoto2_LIBRARY}
     DEPENDS libltdl libusb
+    )
+
+# Re-extract the pristine archive before applying a changed patch.
+ExternalProject_Add_Step(GPhoto2 patch_source
+    DEPENDEES mkdir
+    DEPENDERS download
+    DEPENDS "${GPhoto2_PATCH}"
     )
 
 add_library(GPhoto2::GPhoto2 INTERFACE IMPORTED GLOBAL)
