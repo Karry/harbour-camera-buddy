@@ -5,7 +5,7 @@
 set -xe
 PATH=$PATH:~/SailfishOS/bin/
 
-export OS_VERSION=5.0.0.62
+export OS_VERSION=5.2.0.23
 
 for ARCHITECTURE in aarch64 i486 armv7hl ; do
   sfdk config "no-fix-version"

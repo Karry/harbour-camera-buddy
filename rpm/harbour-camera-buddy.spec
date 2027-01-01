@@ -15,7 +15,7 @@ Name:       harbour-camera-buddy
 # << macros
 
 Summary:    Camera Buddy for Sailfish OS
-Version:    0.3.0
+Version:    0.4.0
 Release:    1
 Group:      Qt/Qt
 License:    GPL-2.0-or-later
@@ -31,11 +31,13 @@ BuildRequires:  pkgconfig(Qt5Svg)
 BuildRequires:  qt5-qttools-linguist
 BuildRequires:  desktop-file-utils
 BuildRequires:  cmake >= 3.9.2
+BuildRequires:  chrpath
 BuildRequires:  gcc-c++
 BuildRequires:  pkgconfig
 BuildRequires:  autoconf
 BuildRequires:  automake
 BuildRequires:  libtool
+BuildRequires:  patch
 BuildRequires:  gettext-devel
 
 %description
@@ -109,6 +111,13 @@ sha1sum    %{buildroot}%{_bindir}/%{name}
 # << files
 
 %changelog
+* Sun Dec 27 2026 Lukas Karas <lukas.karas@centrum.cz> - 0.4.0-1
+- add Norwegian Bokmål translation
+- upgrade libgphoto2 2.5.29 -> 2.5.34
+- speedup initial loading of list of photos
+  Metadata (name, size, date) are now loaded on-demand when scrolling the list of photos.
+  So, first photos are visible faster, not waiting for the whole list to be loaded.
+
 * Mon Mar 16 2026 Lukas Karas <lukas.karas@centrum.cz> - 0.3.0-1
 - button for creating new folder for the download
 - Czech translation

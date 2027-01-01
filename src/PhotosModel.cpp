@@ -17,14 +17,206 @@
   Foundation, Inc., 59 Temple Place, Suite 330, Boston, MA  02111-1307  USA
 */
 
-#include <PhotosModel.h>
+#include "PhotosModel.h"
 
+#include <QCoreApplication>
 #include <QDebug>
-#include <QMutexLocker>
 #include <QRunnable>
-#include <QStandardPaths>
-#include <QThread>
-#include <QThreadPool>
+#include <QSet>
+
+#include <climits>
+#include <cstdlib>
+#include <memory>
+
+namespace {
+
+// Each refresh owns a cancellation flag. Only the GUI callback touches the model.
+template<class Work, class Done>
+class PhotoTask final : public QRunnable {
+    QSharedPointer<CameraDevice> device;
+    QSharedPointer<std::atomic_bool> cancelled;
+    Work work;
+    Done done;
+
+public:
+    PhotoTask(QSharedPointer<CameraDevice> device, QSharedPointer<std::atomic_bool> cancelled,
+              Work work, Done done)
+        : device(device), cancelled(cancelled), work(work), done(done) {}
+
+    void run() override {
+        decltype(work(*device, *cancelled)) response{};
+        if (!*cancelled) {
+            if (device->isValid()) {
+                response = work(*device, *cancelled);
+            } else {
+                response.result = GP_ERROR_IO;
+            }
+        }
+        // CameraDevice destruction waits for its pool, so release it off the worker.
+        QTimer::singleShot(0, QCoreApplication::instance(),
+            [device = std::move(device), cancelled = cancelled, done = done, response = std::move(response)]() {
+                if (!*cancelled) {
+                    done(response);
+                }
+            });
+    }
+};
+
+bool connectionLost(int result) {
+    return result == GP_ERROR_IO || result == GP_ERROR_TIMEOUT || result == GP_ERROR_IO_USB_FIND ||
+           result == GP_ERROR_IO_READ || result == GP_ERROR_IO_WRITE;
+}
+
+void setFileInfo(PhotoInfo &photo, const QString &folder, const QString &name, const CameraFileInfo &info) {
+    photo.name = name;
+    photo.folder = folder;
+    photo.fullPath = folder + (folder.endsWith('/') ? "" : "/") + name;
+    if (info.file.fields & GP_FILE_INFO_SIZE) {
+        photo.size = info.file.size;
+    }
+    if (info.file.fields & GP_FILE_INFO_MTIME) {
+        photo.dateTime = QDateTime::fromTime_t(info.file.mtime);
+    }
+    if (info.file.fields & GP_FILE_INFO_TYPE) {
+        photo.mimeType = QString::fromUtf8(info.file.type);
+    }
+    if ((info.file.fields & GP_FILE_INFO_WIDTH) && (info.file.fields & GP_FILE_INFO_HEIGHT)) {
+        photo.dimensions = QSize(info.file.width, info.file.height);
+    }
+}
+
+using Photos = QList<QSharedPointer<PhotoInfo>>;
+
+int scanCameraFolders(const CameraDevice &device, const std::atomic_bool &cancelled, Photos &photos) {
+    CameraList *rawList = nullptr;
+    int ret = gp_list_new(&rawList);
+    if (ret != GP_OK) {
+        return ret;
+    }
+    std::unique_ptr<CameraList, decltype(&gp_list_free)> list(rawList, gp_list_free);
+    QStringList folders = {"/"};
+    QSet<QString> visited;
+    while (!folders.isEmpty() && !cancelled) {
+        const QString folder = folders.takeFirst();
+        if (visited.contains(folder)) {
+            continue;
+        }
+        visited.insert(folder);
+        const QByteArray path = folder.toUtf8();
+        ret = gp_camera_folder_list_files(device.camera, path.constData(), list.get(), device.context);
+        if (ret != GP_OK && ret != GP_ERROR_NOT_SUPPORTED) {
+            return ret;
+        }
+        const int count = ret == GP_OK ? gp_list_count(list.get()) : 0;
+        for (int i = 0; i < count && !cancelled; ++i) {
+            const char *name = nullptr;
+            ret = gp_list_get_name(list.get(), i, &name);
+            if (ret != GP_OK) {
+                return ret;
+            }
+            CameraFileInfo info{};
+            ret = gp_camera_file_get_info(device.camera, path.constData(), name, &info, device.context);
+            if (connectionLost(ret)) {
+                return ret;
+            }
+            if (ret != GP_OK) {
+                qWarning() << "Failed to get file info for" << name << gp_result_as_string(ret);
+                info = {};
+            }
+            auto photo = QSharedPointer<PhotoInfo>::create();
+            setFileInfo(*photo, folder, QString::fromUtf8(name), info);
+            photos.append(photo);
+        }
+        if (cancelled) {
+            return GP_ERROR_CANCEL;
+        }
+        ret = gp_camera_folder_list_folders(device.camera, path.constData(), list.get(), device.context);
+        if (ret == GP_ERROR_NOT_SUPPORTED) {
+            continue;
+        }
+        if (ret != GP_OK) {
+            return ret;
+        }
+        const int folderCount = gp_list_count(list.get());
+        for (int i = 0; i < folderCount; ++i) {
+            const char *name = nullptr;
+            ret = gp_list_get_name(list.get(), i, &name);
+            if (ret != GP_OK) {
+                return ret;
+            }
+            folders.append(folder + (folder.endsWith('/') ? "" : "/") + QString::fromUtf8(name));
+        }
+    }
+    return GP_OK;
+}
+
+struct Listing {
+    int result = GP_OK;
+    Photos photos;
+};
+
+Listing listPhotos(const CameraDevice &device, const std::atomic_bool &cancelled) {
+    Listing listing;
+    uint32_t *handles = nullptr;
+    uint32_t count = 0;
+    listing.result = gp_camera_list_handles(device.camera, &handles, &count, device.context);
+    std::unique_ptr<uint32_t, decltype(&std::free)> storage(handles, std::free);
+    if (listing.result == GP_ERROR_NOT_SUPPORTED) {
+        listing.result = scanCameraFolders(device, cancelled, listing.photos);
+    } else if (listing.result == GP_OK) {
+        if (count > INT_MAX) {
+            listing.result = GP_ERROR_FIXED_LIMIT_EXCEEDED;
+            return listing;
+        }
+        listing.photos.reserve(static_cast<int>(count));
+        // PTP handles are opaque. Reverse the camera's order, not their numeric values.
+        for (uint32_t i = count; i > 0 && !cancelled; --i) {
+            auto photo = QSharedPointer<PhotoInfo>::create();
+            photo->handle = handles[i - 1];
+            listing.photos.append(photo);
+        }
+    }
+    return listing;
+}
+
+struct Metadata {
+    int result;
+    int isFolder = 0;
+    CameraFilePath path{};
+    CameraFileInfo info{};
+};
+
+struct Preview {
+    int result;
+    QByteArray data;
+};
+
+Preview readPreview(const CameraDevice &device, uint32_t handle, const QString &folder, const QString &name) {
+    Preview preview;
+    CameraFile *file = nullptr;
+    preview.result = gp_file_new(&file);
+    if (preview.result != GP_OK) {
+        return preview;
+    }
+    preview.result = handle
+        ? gp_camera_object_get(device.camera, handle, GP_FILE_TYPE_PREVIEW, file, device.context)
+        : gp_camera_file_get(device.camera, folder.toUtf8().constData(), name.toUtf8().constData(),
+                             GP_FILE_TYPE_PREVIEW, file, device.context);
+    if (preview.result == GP_OK) {
+        const char *data = nullptr;
+        unsigned long size = 0;
+        preview.result = gp_file_get_data_and_size(file, &data, &size);
+        if (preview.result == GP_OK && size > 0 && size <= INT_MAX) {
+            preview.data = QByteArray(data, static_cast<int>(size));
+        } else if (preview.result == GP_OK) {
+            preview.result = GP_ERROR_CORRUPTED_DATA;
+        }
+    }
+    gp_file_free(file);
+    return preview;
+}
+
+} // namespace
 
 QString PhotoInfo::toString() const {
     return QString("%1/%2 (%3, %4)")
@@ -35,6 +227,9 @@ QString PhotoInfo::toString() const {
 }
 
 QString PhotoInfo::sizeString() const {
+    if (name.isEmpty()) {
+        return {};
+    }
     if (size < 1024) {
         return QString("%1 B").arg(size);
     } else if (size < 1024 * 1024) {
@@ -46,19 +241,13 @@ QString PhotoInfo::sizeString() const {
 
 PhotosModel::PhotosModel(QObject *parent)
     : QAbstractListModel(parent)
-    , loading(false)
-    , thumbnailTimer(new QTimer(this))
 {
-    thumbnailTimer->setSingleShot(true);
-    thumbnailTimer->setInterval(100); // Small delay for thumbnail loading
-
-    connect(thumbnailTimer, &QTimer::timeout, this, [this]() {
-        // Process thumbnail loading queue if needed
-    });
 }
 
 PhotosModel::~PhotosModel() {
-    photos.clear();
+    if (cancelled) {
+        *cancelled = true;
+    }
 }
 
 int PhotosModel::rowCount(const QModelIndex &parent) const {
@@ -72,10 +261,6 @@ QVariant PhotosModel::data(const QModelIndex &index, int role) const {
     }
 
     auto photo = photos.at(index.row());
-    if (!photo) {
-        return QVariant();
-    }
-
     switch (role) {
     case NameRole:
         return photo->name;
@@ -92,7 +277,7 @@ QVariant PhotosModel::data(const QModelIndex &index, int role) const {
     case MimeTypeRole:
         return photo->mimeType;
     case DimensionsRole:
-        return QSize(photo->dimensions.width(), photo->dimensions.height());
+        return photo->dimensions;
     case SelectedRole:
         return photo->selected;
     case ThumbnailAvailableRole:
@@ -101,6 +286,10 @@ QVariant PhotosModel::data(const QModelIndex &index, int role) const {
         return photo->thumbnailData;
     case ThumbnailBase64Role:
         return QString::fromUtf8(photo->thumbnailData.toBase64());
+    case MetadataFailedRole:
+        return photo->metadataFailed;
+    case ThumbnailFailedRole:
+        return photo->thumbnailFailed;
     default:
         return QVariant();
     }
@@ -120,6 +309,8 @@ QHash<int, QByteArray> PhotosModel::roleNames() const {
     roles[ThumbnailAvailableRole] = "thumbnailAvailable";
     roles[ThumbnailDataRole] = "thumbnailData";
     roles[ThumbnailBase64Role] = "thumbnailBase64";
+    roles[MetadataFailedRole] = "metadataFailed";
+    roles[ThumbnailFailedRole] = "thumbnailFailed";
     return roles;
 }
 
@@ -131,403 +322,264 @@ Qt::ItemFlags PhotosModel::flags(const QModelIndex &index) const {
 }
 
 bool PhotosModel::setData(const QModelIndex &index, const QVariant &value, int role) {
-    if (!index.isValid() || index.row() >= photos.size()) {
+    if (!index.isValid() || index.row() >= photos.size() || role != SelectedRole) {
         return false;
     }
-
-    auto photo = photos.at(index.row());
-    if (!photo) {
-        return false;
-    }
-
-    if (role == SelectedRole) {
-        if (photo->selected == value.toBool()) {
-            return true;
-        }
-        photo->selected = value.toBool();
-        emit dataChanged(index, index, {SelectedRole});
-        emit selectedCountChanged();
-        return true;
-    }
-
-    return false;
+    selectPhoto(index.row(), value.toBool());
+    return true;
 }
 
 void PhotosModel::setCamera(const QVariant &cameraVariant) {
     camera = cameraVariant.value<QSharedPointer<CameraDevice>>();
-
-    if (camera) {
-        cameraName = camera->model;
-    } else {
-        cameraName.clear();
-    }
-
+    cameraName = camera ? camera->model : QString();
     emit cameraNameChanged();
-
     refresh();
 }
 
 void PhotosModel::refresh() {
-    qDebug() << "PhotosModel::refresh() called";
-    qDebug() << "  loading:" << loading;
-    qDebug() << "  camera:" << (camera ? "valid" : "null");
-
-    if (loading || !camera) {
-        qDebug() << "PhotosModel::refresh() - Skipping: loading=" << loading << ", camera=" << (camera ? "valid" : "null");
-        return;
+    if (cancelled) {
+        *cancelled = true;
     }
-
-    qDebug() << "PhotosModel::refresh() - Setting loading state and clearing photos";
+    cancelled = QSharedPointer<std::atomic_bool>::create(false);
     loading = true;
+    taskActive = false;
+    loadErrorMessage.clear();
+    emit loadErrorChanged();
     emit loadingChanged();
 
-    // Clear existing photos
     beginResetModel();
+    previews.clear();
     photos.clear();
+    selectionCursor = 0;
+    selectedCount = 0;
+    pendingSelections = 0;
+    failedSelections = 0;
     endResetModel();
     emit countChanged();
     emit selectedCountChanged();
 
-    qDebug() << "PhotosModel::refresh() - Starting background photo loading thread";
-
-    if (!camera || !camera->threadPool) {
-        qDebug() << "PhotosModel::refresh() - Camera not available or thread pool not initialized";
-        loading = false;
-        emit loadingChanged();
+    if (!camera || !camera->isValid() || !camera->context || !camera->threadPool) {
+        fail(QObject::tr("Camera not available or not connected"));
         return;
     }
-
-    // Load photos in camera's dedicated single-threaded pool
-    class LoadPhotosRunnable : public QRunnable {
-    private:
-        PhotosModel* model;
-    public:
-        LoadPhotosRunnable(PhotosModel* m) : model(m) { setAutoDelete(true); }
-        void run() override { model->loadPhotosFromCamera(); }
-    };
-    camera->threadPool->start(new LoadPhotosRunnable(this));
+    camera->threadPool->start(new PhotoTask(camera, cancelled, listPhotos, [this](const Listing &listing) {
+        if (listing.result != GP_OK) {
+            fail(tr("Failed to list photos: %1").arg(gp_result_as_string(listing.result)));
+            return;
+        }
+        beginResetModel();
+        photos = listing.photos;
+        endResetModel();
+        loading = false;
+        emit countChanged();
+        emit loadingChanged();
+        loadNext();
+    }));
 }
 
-void PhotosModel::loadPhotosFromCamera() {
-    qDebug() << "PhotosModel::loadPhotosFromCamera() - Background thread started";
-    QMutexLocker locker(&loadMutex);
-
-    qDebug() << "  camera:" << (camera ? "valid" : "null");
-
-    if (!camera || !camera->camera || !camera->context) {
-        qDebug() << "PhotosModel::loadPhotosFromCamera() - Camera not available or not connected";
-        if (camera) {
-            qDebug() << "  camera->camera:" << (camera->camera ? "valid" : "null");
-            qDebug() << "  camera->context:" << (camera->context ? "valid" : "null");
-        }
+void PhotosModel::fail(const QString &message) {
+    qWarning() << message;
+    loadErrorMessage = message;
+    emit loadErrorChanged();
+    if (loading) {
         loading = false;
         emit loadingChanged();
-        emit error(QObject::tr("Camera not available or not connected"));
+    }
+    emit error(message);
+}
+
+void PhotosModel::loadThumbnail(int row) {
+    const auto photo = getPhotoAt(row);
+    if (!photo || photo->thumbnailAvailable || photo->thumbnailFailed || photo->metadataFailed) {
         return;
     }
-
-    qDebug() << "PhotosModel::loadPhotosFromCamera() - Camera is valid, scanning for photos";
-    try {
-        auto newPhotos = scanCameraFolders(camera->camera, camera->context);
-        qDebug() << "PhotosModel::loadPhotosFromCamera() - Found" << newPhotos.size() << "photos";
-
-        // Update model on main thread
-        QTimer::singleShot(0, this, [this, newPhotos]() {
-            qDebug() << "PhotosModel::loadPhotosFromCamera() - Updating UI with" << newPhotos.size() << "photos";
-            beginResetModel();
-            photos = newPhotos;
-            endResetModel();
-
-            loading = false;
-            emit loadingChanged();
-            emit countChanged();
-            emit selectedCountChanged();
-            qDebug() << "PhotosModel::loadPhotosFromCamera() - Photo loading completed successfully";
-        });
-
-    } catch (const std::exception& e) {
-        qDebug() << "PhotosModel::loadPhotosFromCamera() - Exception occurred:" << e.what();
-        loading = false;
-        emit loadingChanged();
-        emit error(QString("Failed to load photos: %1").arg(e.what()));
+    const QPersistentModelIndex request(index(row));
+    if (!previews.contains(request)) {
+        previews.append(request);
+        loadNext();
     }
 }
 
-QList<QSharedPointer<PhotoInfo>> PhotosModel::scanCameraFolders(Camera* camera, GPContext* context) {
-    qDebug() << "PhotosModel::scanCameraFolders() - Starting folder scan";
+void PhotosModel::cancelThumbnail(int row) {
+    previews.removeAll(index(row));
+}
 
-    // Debug camera capabilities
-    CameraAbilities abilities;
-    int ret = gp_camera_get_abilities(camera, &abilities);
-    if (ret == GP_OK) {
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera model:" << abilities.model;
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera library:" << abilities.library;
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera device type:" << abilities.device_type;
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera operations:" << abilities.operations;
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera file operations:" << abilities.file_operations;
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera folder operations:" << abilities.folder_operations;
-    } else {
-        qDebug() << "PhotosModel::scanCameraFolders() - Failed to get camera abilities, error:" << ret;
+void PhotosModel::loadNext() {
+    if (loading || taskActive || !loadErrorMessage.isEmpty()) {
+        return;
+    }
+    if (!camera || !camera->isValid() || !camera->threadPool) {
+        fail(QObject::tr("Camera not available or not connected"));
+        return;
     }
 
-    // Try to get camera summary for more detailed information
-    CameraText summary;
-    ret = gp_camera_get_summary(camera, &summary, context);
-    if (ret == GP_OK) {
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera summary:" << summary.text;
-    } else {
-        qDebug() << "PhotosModel::scanCameraFolders() - Failed to get camera summary, error:" << ret;
-    }
-
-    // Try to get camera about text
-    CameraText about;
-    ret = gp_camera_get_about(camera, &about, context);
-    if (ret == GP_OK) {
-        qDebug() << "PhotosModel::scanCameraFolders() - Camera about:" << about.text;
-    } else {
-        qDebug() << "PhotosModel::scanCameraFolders() - Failed to get camera about, error:" << ret;
-    }
-
-    QList<QSharedPointer<PhotoInfo>> allPhotos;
-
-    // Start with root folder "/"
-    QStringList foldersToScan = {"/"};
-    QStringList processedFolders;
-
-    qDebug() << "PhotosModel::scanCameraFolders() - Initial folders to scan:" << foldersToScan;
-
-    while (!foldersToScan.isEmpty()) {
-        QString currentFolder = foldersToScan.takeFirst();
-        qDebug() << "PhotosModel::scanCameraFolders() - Processing folder:" << currentFolder;
-
-        if (processedFolders.contains(currentFolder)) {
-            qDebug() << "PhotosModel::scanCameraFolders() - Folder already processed, skipping:" << currentFolder;
-            continue;
+    // Submit just one operation so a scroll can replace the waiting requests.
+    while (!previews.isEmpty()) {
+        const int row = previews.first().row();
+        const auto photo = getPhotoAt(row);
+        if (!photo || photo->metadataFailed || photo->thumbnailFailed || photo->thumbnailAvailable) {
+            previews.removeFirst();
+        } else if (photo->name.isEmpty()) {
+            return loadMetadata(row);
+        } else {
+            return loadPreview(row);
         }
-        processedFolders.append(currentFolder);
+    }
+    while (pendingSelections > failedSelections && selectionCursor < photos.size()) {
+        const auto &photo = photos.at(selectionCursor);
+        if (photo->needsSelectionInfo() && !photo->metadataFailed) {
+            return loadMetadata(selectionCursor);
+        }
+        ++selectionCursor;
+    }
+}
 
-        // Scan current folder for photos
-        qDebug() << "PhotosModel::scanCameraFolders() - Scanning folder for photos:" << currentFolder;
-        auto folderPhotos = scanFolder(camera, context, currentFolder);
-        qDebug() << "PhotosModel::scanCameraFolders() - Found" << folderPhotos.size() << "photos in folder:" << currentFolder;
-        allPhotos.append(folderPhotos);
-
-        // Get subfolders
-        qDebug() << "PhotosModel::scanCameraFolders() - Looking for subfolders in:" << currentFolder;
-        CameraList *folderList = nullptr;
-        int ret = gp_list_new(&folderList);
-        if (ret == GP_OK) {
-            qDebug() << "PhotosModel::scanCameraFolders() - Created folder list successfully, calling gp_camera_folder_list_folders";
-            ret = gp_camera_folder_list_folders(camera, currentFolder.toUtf8().constData(), folderList, context);
-            qDebug() << "PhotosModel::scanCameraFolders() - gp_camera_folder_list_folders returned:" << ret;
-
-            if (ret == GP_OK) {
-                int folderCount = gp_list_count(folderList);
-                qDebug() << "PhotosModel::scanCameraFolders() - Found" << folderCount << "subfolders in:" << currentFolder;
-
-                // Log all found subfolders
-                for (int i = 0; i < folderCount; i++) {
-                    const char* folderName = nullptr;
-                    if (gp_list_get_name(folderList, i, &folderName) == GP_OK) {
-                        QString subFolder = currentFolder;
-                        if (!subFolder.endsWith("/")) {
-                            subFolder += "/";
-                        }
-                        subFolder += QString::fromUtf8(folderName);
-                        qDebug() << "PhotosModel::scanCameraFolders() - Found subfolder:" << subFolder;
-
-                        if (!processedFolders.contains(subFolder)) {
-                            foldersToScan.append(subFolder);
-                            qDebug() << "PhotosModel::scanCameraFolders() - Added to scan queue:" << subFolder;
-                        } else {
-                            qDebug() << "PhotosModel::scanCameraFolders() - Subfolder already processed, skipping:" << subFolder;
-                        }
-                    } else {
-                        qDebug() << "PhotosModel::scanCameraFolders() - Failed to get name for subfolder index:" << i;
-                    }
+void PhotosModel::loadMetadata(int row) {
+    taskActive = true;
+    camera->threadPool->start(new PhotoTask(camera, cancelled,
+        [handle = photos.at(row)->handle](const CameraDevice &device, const std::atomic_bool &) {
+            Metadata metadata;
+            metadata.result = gp_camera_object_info(device.camera, handle, &metadata.path, &metadata.info,
+                                                    &metadata.isFolder, device.context);
+            return metadata;
+        },
+        [this, row](const Metadata &metadata) {
+            auto photo = photos.at(row);
+            const bool pending = photo->needsSelectionInfo();
+            if (metadata.result != GP_OK) {
+                qWarning() << "Failed to read object" << photo->handle << gp_result_as_string(metadata.result);
+                photo->metadataFailed = true;
+                failedSelections += pending;
+                emit dataChanged(index(row), index(row), {MetadataFailedRole});
+                if (connectionLost(metadata.result)) {
+                    fail(QObject::tr("Camera not available or not connected"));
                 }
+            } else if (metadata.isFolder) {
+                beginRemoveRows({}, row, row);
+                setSelection(row, false);
+                photos.removeAt(row);
+                if (selectionCursor > row) {
+                    --selectionCursor;
+                }
+                endRemoveRows();
+                emit countChanged();
             } else {
-                qDebug() << "PhotosModel::scanCameraFolders() - Failed to list folders in" << currentFolder << ", gphoto2 error code:" << ret;
-                // Try to get human-readable error
-                const char* errorMsg = gp_result_as_string(ret);
-                qDebug() << "PhotosModel::scanCameraFolders() - Error message:" << errorMsg;
+                setFileInfo(*photo, QString::fromUtf8(metadata.path.folder), QString::fromUtf8(metadata.path.name),
+                            metadata.info);
+                if (pending) {
+                    --pendingSelections;
+                }
+                if (photo->selectIfJpeg) {
+                    setSelection(row, true, true);
+                }
+                emit dataChanged(index(row), index(row));
             }
-            gp_list_free(folderList);
-        } else {
-            qDebug() << "PhotosModel::scanCameraFolders() - Failed to create folder list, gphoto2 error code:" << ret;
-            const char* errorMsg = gp_result_as_string(ret);
-            qDebug() << "PhotosModel::scanCameraFolders() - Error message:" << errorMsg;
-        }
-    }
-
-    qDebug() << "PhotosModel::scanCameraFolders() - Folder scan completed, total photos found:" << allPhotos.size();
-    return allPhotos;
+            if (pending) {
+                emit selectedCountChanged();
+            }
+            taskActive = false;
+            loadNext();
+        }), -1);
 }
 
-QList<QSharedPointer<PhotoInfo>> PhotosModel::scanFolder(Camera* camera, GPContext* context, const QString& folder) {
-    qDebug() << "PhotosModel::scanFolder() - Scanning folder:" << folder;
-    QList<QSharedPointer<PhotoInfo>> photos;
-
-    CameraList *fileList = nullptr;
-    int ret = gp_list_new(&fileList);
-    if (ret != GP_OK) {
-        qDebug() << "PhotosModel::scanFolder() - Failed to create file list for folder:" << folder << ", error:" << ret;
-        return photos;
-    }
-
-    ret = gp_camera_folder_list_files(camera, folder.toUtf8().constData(), fileList, context);
-    if (ret != GP_OK) {
-        qDebug() << "PhotosModel::scanFolder() - Failed to list files in folder:" << folder << ", error:" << ret;
-        gp_list_free(fileList);
-        return photos;
-    }
-
-    int fileCount = gp_list_count(fileList);
-    qDebug() << "PhotosModel::scanFolder() - Found" << fileCount << "files in folder:" << folder;
-
-    for (int i = 0; i < fileCount; i++) {
-        const char* fileName = nullptr;
-        if (gp_list_get_name(fileList, i, &fileName) == GP_OK) {
-            QString name = QString::fromUtf8(fileName);
-            qDebug() << "PhotosModel::scanFolder() - Processing file:" << name;
-
-            auto photo = QSharedPointer<PhotoInfo>::create();
-            photo->name = name;
-            photo->folder = folder;
-            photo->fullPath = folder + (folder.endsWith("/") ? "" : "/") + name;
-
-            // Try to get additional info
-            try {
-                qDebug() << "PhotosModel::scanFolder() - Getting detailed photo info for:" << name;
-                *photo = getPhotoInfo(camera, context, folder, name);
-                qDebug() << "PhotosModel::scanFolder() - Successfully got photo info for:" << name;
-            } catch (const std::exception& e) {
-                qDebug() << "PhotosModel::scanFolder() - Failed to get detailed photo info for:" << name << ", error:" << e.what();
-                // Keep basic info if detailed info fails
-            } catch (...) {
-                qDebug() << "PhotosModel::scanFolder() - Failed to get detailed photo info for:" << name << ", unknown error";
-                // Keep basic info if detailed info fails
+void PhotosModel::loadPreview(int row) {
+    taskActive = true;
+    const auto photo = photos.at(row);
+    camera->threadPool->start(new PhotoTask(camera, cancelled,
+        [handle = photo->handle, folder = photo->folder, name = photo->name]
+        (const CameraDevice &device, const std::atomic_bool &) {
+            return readPreview(device, handle, folder, name);
+        },
+        [this, row](const Preview &preview) {
+            auto photo = photos.at(row);
+            photo->thumbnailData = preview.data;
+            photo->thumbnailAvailable = preview.result == GP_OK;
+            photo->thumbnailFailed = !photo->thumbnailAvailable;
+            if (photo->thumbnailFailed) {
+                qWarning() << "Failed to load preview for" << photo->fullPath << gp_result_as_string(preview.result);
+                if (connectionLost(preview.result)) {
+                    fail(QObject::tr("Camera not available or not connected"));
+                }
             }
-
-            photos.append(photo);
-            qDebug() << "PhotosModel::scanFolder() - Added photo to list:" << name;
-
-        } else {
-            qDebug() << "PhotosModel::scanFolder() - Failed to get filename for index:" << i;
-        }
-    }
-
-    gp_list_free(fileList);
-    qDebug() << "PhotosModel::scanFolder() - Completed scanning folder:" << folder << ", found" << photos.size() << "photos";
-    return photos;
+            emit dataChanged(index(row), index(row),
+                             {ThumbnailAvailableRole, ThumbnailDataRole, ThumbnailBase64Role, ThumbnailFailedRole});
+            emit thumbnailLoaded(row);
+            taskActive = false;
+            loadNext();
+        }), -1);
 }
 
-PhotoInfo PhotosModel::getPhotoInfo(Camera* camera, GPContext* context, const QString& folder, const QString& filename) {
-    PhotoInfo info;
-    info.name = filename;
-    info.folder = folder;
-    info.fullPath = folder + (folder.endsWith("/") ? "" : "/") + filename;
-
-    // Try to get file info
-    CameraFileInfo fileInfo;
-    int ret = gp_camera_file_get_info(camera, folder.toUtf8().constData(), filename.toUtf8().constData(), &fileInfo, context);
-    if (ret == GP_OK) {
-        if (fileInfo.file.fields & GP_FILE_INFO_SIZE) {
-            info.size = fileInfo.file.size;
-        }
-        if (fileInfo.file.fields & GP_FILE_INFO_MTIME) {
-            info.dateTime = QDateTime::fromTime_t(fileInfo.file.mtime);
-        }
-        if (fileInfo.file.fields & GP_FILE_INFO_TYPE) {
-            info.mimeType = QString::fromUtf8(fileInfo.file.type);
-        }
-        if (fileInfo.file.fields & GP_FILE_INFO_WIDTH && fileInfo.file.fields & GP_FILE_INFO_HEIGHT) {
-            info.dimensions = QSize(fileInfo.file.width, fileInfo.file.height);
-        }
+void PhotosModel::setSelection(int row, bool select, bool ifJpeg) {
+    auto &photo = *photos.at(row);
+    const bool wasPending = photo.needsSelectionInfo();
+    const bool wasSelected = photo.selected;
+    photo.selectIfJpeg = ifJpeg && photo.name.isEmpty();
+    photo.selected = select && (!ifJpeg || photo.name.endsWith(".jpg", Qt::CaseInsensitive) ||
+                               photo.name.endsWith(".jpeg", Qt::CaseInsensitive));
+    selectedCount += photo.selected - wasSelected;
+    const int change = photo.needsSelectionInfo() - wasPending;
+    pendingSelections += change;
+    if (photo.metadataFailed) {
+        failedSelections += change;
     }
+    if (change > 0) {
+        selectionCursor = qMin(selectionCursor, row);
+    }
+}
 
-    return info;
+void PhotosModel::selectMatching(bool select, bool onlyJpegs) {
+    if (photos.isEmpty()) {
+        return;
+    }
+    for (int row = 0; row < photos.size(); ++row) {
+        setSelection(row, select, onlyJpegs);
+    }
+    emit dataChanged(index(0), index(photos.size() - 1), {SelectedRole});
+    emit selectedCountChanged();
+    loadNext();
 }
 
 void PhotosModel::selectAll(bool select) {
-    if (photos.isEmpty()) {
-        return;
-    }
-
-    for (auto& photo : photos) {
-        photo->selected = select;
-    }
-
-    emit dataChanged(index(0), index(photos.size() - 1), {SelectedRole});
-    emit selectedCountChanged();
+    selectMatching(select, false);
 }
 
 void PhotosModel::selectJpegs() {
-    if (photos.isEmpty()) {
-        return;
-    }
-
-    for (auto& photo : photos) {
-        QString lowerName = photo->name.toLower();
-        if (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) {
-            photo->selected = true;
-        } else {
-            photo->selected = false;
-        }
-    }
-
-    emit dataChanged(index(0), index(photos.size() - 1), {SelectedRole});
-    emit selectedCountChanged();
+    selectMatching(true, true);
 }
 
-void PhotosModel::selectPhoto(int index, bool select) {
-    if (index < 0 || index >= photos.size()) {
+void PhotosModel::selectPhoto(int row, bool select) {
+    const auto photo = getPhotoAt(row);
+    if (!photo || (photo->selected == select && !photo->selectIfJpeg)) {
         return;
     }
-    if (photos[index]->selected == select) {
-        return;
-    }
-
-    photos[index]->selected = select;
-
-    auto modelIndex = this->index(index);
-    emit dataChanged(modelIndex, modelIndex, {SelectedRole});
+    setSelection(row, select);
+    emit dataChanged(index(row), index(row), {SelectedRole});
     emit selectedCountChanged();
+    loadNext();
 }
 
 void PhotosModel::toggleSelection(int index) {
-    if (index < 0 || index >= photos.size()) {
-        return;
+    const auto photo = getPhotoAt(index);
+    if (photo) {
+        selectPhoto(index, !photo->selected);
     }
-
-    selectPhoto(index, !photos[index]->selected);
-}
-
-int PhotosModel::getSelectedCount() const {
-    int count = 0;
-    for (const auto& photo : photos) {
-        if (photo->selected) {
-            count++;
-        }
-    }
-    return count;
 }
 
 QSharedPointer<PhotoInfo> PhotosModel::getPhotoAt(int index) const {
-    if (index < 0 || index >= photos.size()) {
-        return QSharedPointer<PhotoInfo>();
-    }
-    return photos[index];
+    return photos.value(index);
 }
 
 QVariantList PhotosModel::getSelectedPhotos() const {
     QVariantList selected;
+    if (pendingSelections || !loadErrorMessage.isEmpty() || !camera || !camera->isValid()) {
+        qWarning() << "Cannot download an incomplete selection";
+        return selected;
+    }
     for (const auto& photo : photos) {
         if (photo->selected) {
             selected.append(QVariant::fromValue(photo));
         }
     }
-    qDebug() << "Returning" << selected.size() << "selected photos";
     return selected;
 }
 
@@ -536,93 +588,4 @@ QVariant PhotosModel::getCamera() const {
         return QVariant();
     }
     return QVariant::fromValue(camera);
-}
-
-void PhotosModel::loadThumbnail(int index) {
-    if (index < 0 || index >= photos.size() || !camera) {
-        return;
-    }
-
-    auto photo = photos[index];
-    if (photo->thumbnailAvailable) {
-        return; // Already loaded
-    }
-
-    if (!camera || !camera->camera || !camera->context) {
-        return;
-    }
-
-    // Load thumbnail in background
-    class LoadThumbnailRunnable : public QRunnable {
-    private:
-        PhotosModel* model;
-        int index;
-        QSharedPointer<PhotoInfo> photo;
-        QSharedPointer<CameraDevice> camera;
-    public:
-        LoadThumbnailRunnable(PhotosModel* m, int idx, QSharedPointer<PhotoInfo> p, QSharedPointer<CameraDevice> c)
-            : model(m), index(idx), photo(p), camera(c) { setAutoDelete(true); }
-
-        void run() override {
-            try {
-                QByteArray thumbnailData = model->loadThumbnailData(camera->camera, camera->context, photo->folder, photo->name);
-
-                auto photoCopy = photo; // Capture shared pointer
-                auto modelCopy = model;
-                auto indexCopy = index;
-
-                QTimer::singleShot(0, model, [photoCopy, modelCopy, indexCopy, thumbnailData]() {
-                    photoCopy->thumbnailData = thumbnailData;
-                    photoCopy->thumbnailAvailable = !thumbnailData.isEmpty();
-
-                    auto modelIndex = modelCopy->index(indexCopy);
-                    emit modelCopy->dataChanged(modelIndex, modelIndex,
-                        {ThumbnailAvailableRole, ThumbnailDataRole, ThumbnailBase64Role});
-                    emit modelCopy->thumbnailLoaded(indexCopy);
-                    qDebug() << "Thumbnail loaded for photo at index" << indexCopy; //  << "base64:" << QString::fromUtf8(thumbnailData.toBase64());
-                });
-
-            } catch (...) {
-                // Thumbnail loading failed, but don't emit error for this
-                qWarning() << "Failed to load thumbnail for photo at index" << index;
-            }
-        }
-    };
-
-    qDebug() << "Loading thumbnail for photo at index" << index << ":" << photo->fullPath;
-
-    // Use camera's dedicated single-threaded pool for gphoto2 operations
-    if (!camera->threadPool) {
-        qWarning() << "Camera thread pool not initialized for thumbnail loading";
-        return;
-    }
-
-    camera->threadPool->start(new LoadThumbnailRunnable(this, index, photo, camera));
-}
-
-QByteArray PhotosModel::loadThumbnailData(Camera* camera, GPContext* context, const QString& folder, const QString& filename) {
-    CameraFile *file = nullptr;
-    int ret = gp_file_new(&file);
-    if (ret != GP_OK) {
-        return QByteArray();
-    }
-
-    ret = gp_camera_file_get(camera, folder.toUtf8().constData(), filename.toUtf8().constData(),
-                            GP_FILE_TYPE_PREVIEW, file, context);
-
-    QByteArray data;
-    if (ret == GP_OK) {
-        const char* fileData = nullptr;
-        unsigned long fileSize = 0;
-        if (gp_file_get_data_and_size(file, &fileData, &fileSize) == GP_OK) {
-            data = QByteArray(fileData, fileSize);
-        } else {
-            qWarning() << "Failed to get thumbnail data and size for" << folder + "/" + filename;
-        }
-    } else {
-        qWarning() << "Failed to get thumbnail file for" << folder + "/" + filename << ", gphoto2 error code:" << ret;
-    }
-
-    gp_file_free(file);
-    return data;
 }

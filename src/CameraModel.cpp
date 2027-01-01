@@ -437,9 +437,13 @@ void CameraModel::cleanupRemoved(const QList<QSharedPointer<CameraDevice>> &allD
         }
     };
 
-    for (auto &camera: cameras) {
-        if (camera->isValid() && camera->threadPool){
-            camera->threadPool->start(new KeepAliveRunnable(camera));
+    for (const auto &camera : cameras) {
+        if (camera->isValid() && camera->threadPool) {
+            // Skip busy cameras rather than queueing pings behind scans or downloads.
+            auto *keepAlive = new KeepAliveRunnable(camera);
+            if (!camera->threadPool->tryStart(keepAlive)) {
+                delete keepAlive;
+            }
         }
     }
 

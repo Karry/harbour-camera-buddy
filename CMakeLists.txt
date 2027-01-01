@@ -6,7 +6,7 @@
 # Redistribution and use is allowed according to the terms of the BSD license.
 
 cmake_policy(SET CMP0048 NEW)
-project(harbour-camera-buddy VERSION 0.3.0 LANGUAGES C CXX)
+project(harbour-camera-buddy VERSION 0.4.0 LANGUAGES C CXX)
 
 # project version
 set(CAMERA_BUDDY_MAJOR_VERSION ${PROJECT_VERSION_MAJOR})
@@ -267,6 +267,6 @@ install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/dependencies/installroot/lib/libgp
     DESTINATION share/${HARBOUR_APP_NAME}/lib
     FILES_MATCHING PATTERN "*.so")
 
-install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/dependencies/installroot/lib/libgphoto2/2.5.29
+install(DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/dependencies/installroot/lib/libgphoto2/2.5.34
     DESTINATION share/${HARBOUR_APP_NAME}/lib/libgphoto2
     FILES_MATCHING PATTERN "*.so")
