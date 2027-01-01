@@ -113,6 +113,7 @@ sha1sum    %{buildroot}%{_bindir}/%{name}
 %changelog
 * Sun Dec 27 2026 Lukas Karas <lukas.karas@centrum.cz> - 0.4.0-1
 - add Norwegian Bokmål translation
+- upgrade libgphoto2 2.5.29 -> 2.5.34
 
 * Mon Mar 16 2026 Lukas Karas <lukas.karas@centrum.cz> - 0.3.0-1
 - button for creating new folder for the download
